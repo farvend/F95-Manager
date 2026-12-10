@@ -3,7 +3,8 @@
 //! F95 no longer links to hostings directly. A download entry points to a page
 //! that either
 //! - runs a script check: the page carries `data-code`, and the host URL comes
-//!   back after a POST with the decoded code (see `page.js`), or
+//!   back after a POST with the decoded code (see `page.js`), sent no sooner
+//!   than the page's `data-wait` seconds after it was opened, or
 //! - asks for an hCaptcha (`f95dl-hcaptcha`), which a plain HTTP client cannot
 //!   solve.
 //!
@@ -26,6 +27,10 @@ use scraper::{Html, Selector};
 /// `page.js` hands the code back after 2.1s; the server wants more than one
 /// whole second between the page load and the form submission.
 const SCRIPT_CHECK_DELAY: Duration = Duration::from_millis(2100);
+
+/// Added to the page's `data-wait` like `page.js` does: the server counts
+/// whole seconds and its clocks differ a little.
+const WAIT_MARGIN: Duration = Duration::from_millis(300);
 
 const LINK_GONE_NOTICE: &str = "That link is no longer in the post";
 const CAPTCHA_MARKER: &str = "f95dl-hcaptcha";
@@ -142,7 +147,7 @@ pub async fn resolve_host_url(page_url: &Url) -> Result<Url, F95DlError> {
         None => return Err(check_page.unusable()),
     };
 
-    tokio::time::sleep(SCRIPT_CHECK_DELAY).await;
+    tokio::time::sleep(check.submit_delay()).await;
 
     let go_html = client
         .post(page_url.clone())
@@ -210,6 +215,16 @@ pub fn decode_script_code(hidden: &str) -> Result<String, F95DlError> {
 pub struct ScriptCheck {
     pub token: String,
     pub code: String,
+    /// `data-wait`: the server rejects the answer (and serves a fresh check
+    /// page) when the page has been open for less than this.
+    pub wait: Duration,
+}
+
+impl ScriptCheck {
+    /// How long to keep the page "open" before posting the answer.
+    fn submit_delay(&self) -> Duration {
+        SCRIPT_CHECK_DELAY.max(self.wait + WAIT_MARGIN)
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -225,13 +240,20 @@ pub struct DownloadPage {
 impl DownloadPage {
     pub fn parse(html: &str) -> Result<Self, F95DlError> {
         let document = Html::parse_document(html);
-        let code = attribute(&document, &SEL_CODE, "data-code");
+        let check_element = document.select(&SEL_CODE).next().map(|element| element.value());
+        let code = check_element
+            .and_then(|element| element.attr("data-code"))
+            .map(str::to_string);
         let token = attribute(&document, &SEL_TOKEN, "value");
         if code.is_some() && token.is_none() {
             return Err(F95DlError::MissingToken);
         }
+        let wait = check_element
+            .and_then(|element| element.attr("data-wait"))
+            .and_then(|seconds| seconds.trim().parse::<u64>().ok())
+            .map_or(Duration::ZERO, Duration::from_secs);
         let script_check = match (token, code) {
-            (Some(token), Some(code)) => Some(ScriptCheck { token, code }),
+            (Some(token), Some(code)) => Some(ScriptCheck { token, code, wait }),
             _ => None,
         };
         let host_url = match attribute(&document, &SEL_GO, "data-url")
@@ -295,7 +317,7 @@ mod tests {
 
     const CHECK_PAGE: &str = r#"
         <html data-template="f95dl_check">
-        <div class="f95dl-page" data-code="cRXJ3ak5COXh4NXRvMWY0cC4yMzgxMDQzOTcx"></div>
+        <div class="f95dl-page" data-xf-init="f95dl-page" data-auto="5" data-code="cRXJ3ak5COXh4NXRvMWY0cC4yMzgxMDQzOTcx" data-front="1" data-wait="5" data-real="1"></div>
         <form action="/dl/21783444/?u=1&amp;k=2&amp;r=3&amp;t=4" method="post">
             <input type="hidden" name="_xfToken" value="1793401832,7631e0cfbb7c58d4cc31c31e6467e65a" />
             <input type="hidden" name="had_check" value="0" />
@@ -366,6 +388,8 @@ mod tests {
             check.token,
             "1793401832,7631e0cfbb7c58d4cc31c31e6467e65a"
         );
+        assert_eq!(check.wait, Duration::from_secs(5));
+        assert_eq!(check.submit_delay(), Duration::from_millis(5300));
         assert!(!page.has_captcha);
         assert!(page.host_url.is_none());
     }
